@@ -150,7 +150,7 @@ describe('HomePage shortcuts card', () => {
     expect(window.location.hash).toBe('#/models')
     fireEvent.click(screen.getByRole('button', { name: 'home.starOnGitHub' }))
     await waitFor(() =>
-      expect(openUrl).toHaveBeenCalledWith('https://github.com/tover0314-w/opentypeless'),
+      expect(openUrl).toHaveBeenCalledWith('https://github.com/ouor/opentypeless'),
     )
   })
   it('updates the current provider and model summary from the live config store', () => {

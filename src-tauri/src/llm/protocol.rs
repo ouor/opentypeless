@@ -173,6 +173,44 @@ fn normalize_anthropic_model(model: &str) -> String {
     }
 }
 
+/// Claude models that still accept `temperature` on the Messages API.
+/// Opus 4.7+, Sonnet 5+, Haiku 5.5+ and Fable reject it (or any non-default value)
+/// with a 400, so unknown and future models fall back to the API default instead.
+fn anthropic_model_accepts_temperature(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    if ["claude-2", "claude-3", "claude-instant"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
+    {
+        return true;
+    }
+    let Some(rest) = ["claude-opus-4", "claude-sonnet-4", "claude-haiku-4"]
+        .iter()
+        .find_map(|family| model.strip_prefix(family))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(segment) = rest
+        .strip_prefix('-')
+        .and_then(|suffix| suffix.split('-').next())
+    else {
+        return false;
+    };
+    if !segment.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    match segment.len() {
+        // Dated 4.0 snapshot, e.g. claude-sonnet-4-20250514.
+        8 => true,
+        // Minor version: 4-0, 4-1, 4-5 and 4-6 accept sampling controls.
+        1 => segment.parse::<u8>().is_ok_and(|minor| minor <= 6),
+        _ => false,
+    }
+}
+
 pub fn build_chat_body(
     provider: &str,
     base_url: &str,
@@ -198,13 +236,20 @@ pub fn build_chat_body(
                 }
             }
 
+            let model = normalize_anthropic_model(model);
+            let accepts_temperature = anthropic_model_accepts_temperature(&model);
             let mut body = json!({
-                "model": normalize_anthropic_model(model),
+                "model": model,
                 "messages": anthropic_messages,
                 "max_tokens": max_tokens,
-                "temperature": temperature.clamp(0.0, 1.0),
                 "stream": stream
             });
+            if accepts_temperature {
+                body.as_object_mut().unwrap().insert(
+                    "temperature".to_string(),
+                    json!(temperature.clamp(0.0, 1.0)),
+                );
+            }
             if !system_parts.is_empty() {
                 body.as_object_mut().unwrap().insert(
                     "system".to_string(),
@@ -562,7 +607,68 @@ mod tests {
         assert_eq!(body["system"], "Be concise.");
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
         assert_eq!(body["max_tokens"], 256);
+        assert_eq!(body["temperature"], 0.3);
         assert!(body.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn native_anthropic_omits_temperature_for_models_that_reject_it() {
+        for model in [
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            " Claude-Opus-5-5 ",
+            "anthropic/claude-sonnet-5-5",
+            "claude-sonnet-4x",
+            "some-future-model",
+        ] {
+            for stream in [false, true] {
+                let body = build_chat_body(
+                    "claude",
+                    "https://api.anthropic.com/v1",
+                    model,
+                    messages(),
+                    256,
+                    0.3,
+                    stream,
+                );
+                assert!(body.get("temperature").is_none(), "model={model}");
+                assert_eq!(body["max_tokens"], 256);
+            }
+        }
+    }
+
+    #[test]
+    fn native_anthropic_keeps_temperature_for_legacy_models() {
+        for model in [
+            "claude-sonnet-4",
+            "claude-sonnet-4-0",
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-1",
+            "claude-opus-4-1-20250805",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-3-7-sonnet-latest",
+            "claude-3-5-haiku-20241022",
+        ] {
+            let body = build_chat_body(
+                "anthropic",
+                "https://api.anthropic.com/v1",
+                model,
+                messages(),
+                256,
+                1.7,
+                false,
+            );
+            assert_eq!(body["temperature"], 1.0, "model={model}");
+        }
     }
 
     #[test]

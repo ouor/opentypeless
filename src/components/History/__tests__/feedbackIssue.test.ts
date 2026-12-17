@@ -34,7 +34,7 @@ const config = {
 function params(url: string) {
   const parsed = new URL(url)
   expect(`${parsed.origin}${parsed.pathname}`).toBe(
-    'https://github.com/tover0314-w/opentypeless/issues/new',
+    'https://github.com/ouor/opentypeless/issues/new',
   )
   return parsed.searchParams
 }

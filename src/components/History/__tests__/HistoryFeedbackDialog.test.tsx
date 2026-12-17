@@ -130,7 +130,7 @@ describe('HistoryFeedbackDialog', () => {
     fireEvent.click(sendButton())
     await waitFor(() => expect(onClose).toHaveBeenCalled())
     const url = new URL(mocks.openUrl.mock.calls[0][0] as string)
-    expect(url.pathname).toBe('/tover0314-w/opentypeless/issues/new')
+    expect(url.pathname).toBe('/ouor/opentypeless/issues/new')
     expect(url.searchParams.get('summary')).toBe('Brand name was split')
     expect(url.searchParams.get('actual')).toContain('OpenTypeless rocks')
     expect(url.searchParams.get('version')).toBe('1.1.64')
