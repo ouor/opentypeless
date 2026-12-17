@@ -57,3 +57,6 @@ docs/superpowers/
 
 # Local isolated worktrees
 .worktrees/
+
+# Local release builds
+release-out/
