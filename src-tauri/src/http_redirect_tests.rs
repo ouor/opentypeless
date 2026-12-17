@@ -3,6 +3,9 @@ use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 fn read_request(socket: &mut TcpStream) -> String {
+    // Sockets accepted from a non-blocking listener inherit non-blocking mode
+    // on Windows, which made reads fail with WouldBlock.
+    socket.set_nonblocking(false).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();

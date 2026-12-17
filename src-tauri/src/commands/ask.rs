@@ -23,6 +23,11 @@ pub const ASK_MAX_QUESTION_CHARS: usize = 500;
 pub(crate) const ASK_CANCELLED: &str = "Ask cancelled";
 pub const ASK_MAX_SELECTED_TEXT_CHARS: usize = 4_000;
 pub const ASK_OUTPUT_TOKEN_LIMIT: u32 = 80;
+/// Claude's tokenizer (Opus 4.7 and later) spends about 80 tokens on a
+/// 40-word English answer and more on Korean or Japanese, so the shared
+/// 80-token cap cut off answers that followed the prompt. Brevity still
+/// comes from the "under 40 words" instruction.
+pub const ASK_ANTHROPIC_OUTPUT_TOKEN_LIMIT: u32 = 320;
 pub const ASK_TRANSFORMATION_TOKEN_LIMIT: u32 = 2048;
 struct TranscriptCleanup {
     error: Arc<Mutex<Option<String>>>,
@@ -990,6 +995,18 @@ fn ask_output_token_budget(question: &str) -> u32 {
     }
 }
 
+fn ask_output_token_budget_for_config(config: &storage::AppConfig, question: &str) -> u32 {
+    let budget = ask_output_token_budget(question);
+    let native_anthropic =
+        crate::llm::protocol::detect_api_kind(&config.llm_provider, &config.llm_base_url)
+            == crate::llm::protocol::LlmApiKind::AnthropicMessages;
+    if native_anthropic {
+        budget.max(ASK_ANTHROPIC_OUTPUT_TOKEN_LIMIT)
+    } else {
+        budget
+    }
+}
+
 fn build_byok_ask_body_for_context(
     question: &str,
     model: &str,
@@ -1021,7 +1038,7 @@ fn build_byok_ask_body_for_context(
     Ok(body)
 }
 
-fn build_byok_ask_body_for_config(
+pub(crate) fn build_byok_ask_body_for_config(
     config: &storage::AppConfig,
     question: &str,
     selected_text: Option<&str>,
@@ -1034,7 +1051,7 @@ fn build_byok_ask_body_for_config(
         &config.llm_base_url,
         &config.llm_model,
         ask_messages_from_sanitized(&question, selected_text.as_ref()),
-        ask_output_token_budget(&question),
+        ask_output_token_budget_for_config(config, &question),
         0.2,
         false,
     );
@@ -1454,7 +1471,7 @@ fn extract_cloud_error_message(value: &serde_json::Value) -> Option<String> {
     None
 }
 
-async fn ask_via_byok(
+pub(crate) async fn ask_via_byok(
     client: &reqwest::Client,
     config: &storage::AppConfig,
     api_key: &str,
@@ -3959,8 +3976,26 @@ mod tests {
             socket
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
+            // Read the whole request: closing with unread bytes resets the
+            // connection on Windows and the client never sees the 401.
+            let mut request = Vec::new();
             let mut buffer = [0_u8; 4096];
-            assert!(socket.read(&mut buffer).unwrap() > 0);
+            loop {
+                let count = socket.read(&mut buffer).unwrap();
+                assert!(count > 0, "request ended early");
+                request.extend_from_slice(&buffer[..count]);
+                let Some(end) = request.windows(4).position(|b| b == b"\r\n\r\n") else {
+                    continue;
+                };
+                let length = String::from_utf8_lossy(&request[..end])
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
             let body = "Invalid synthetic-ask-private-key repeated synthetic-ask-private-key";
             write!(socket, "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
@@ -4899,7 +4934,7 @@ mod tests {
         let config = storage::AppConfig {
             llm_provider: "claude".to_string(),
             llm_base_url: "https://api.anthropic.com/v1".to_string(),
-            llm_model: "claude-sonnet-4-0".to_string(),
+            llm_model: "claude-sonnet-5-5".to_string(),
             ..storage::AppConfig::default()
         };
 
@@ -4907,29 +4942,65 @@ mod tests {
 
         assert!(body["system"].as_str().unwrap().contains("40 words"));
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["max_tokens"], ASK_ANTHROPIC_OUTPUT_TOKEN_LIMIT);
+        assert_eq!(body["thinking"], json!({"type": "between_tools"}));
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn byok_ask_anthropic_budget_leaves_room_for_claude_tokenizer_and_thinking() {
+        for (model, expected) in [
+            ("claude-sonnet-4-6", ASK_ANTHROPIC_OUTPUT_TOKEN_LIMIT),
+            ("claude-haiku-5-5", ASK_ANTHROPIC_OUTPUT_TOKEN_LIMIT),
+            (
+                "claude-opus-5-5",
+                ASK_ANTHROPIC_OUTPUT_TOKEN_LIMIT
+                    + crate::llm::protocol::ANTHROPIC_THINKING_HEADROOM_TOKENS,
+            ),
+        ] {
+            let config = storage::AppConfig {
+                llm_provider: "claude".to_string(),
+                llm_base_url: "https://api.anthropic.com/v1".to_string(),
+                llm_model: model.to_string(),
+                ..storage::AppConfig::default()
+            };
+            let body = build_byok_ask_body_for_config(&config, "Explain this", None).unwrap();
+            assert_eq!(body["max_tokens"], expected, "model={model}");
+        }
+        // Claude through an OpenAI-compatible proxy keeps the shared budget.
+        let config = storage::AppConfig {
+            llm_provider: "openrouter".to_string(),
+            llm_base_url: "https://openrouter.ai/api/v1".to_string(),
+            llm_model: "anthropic/claude-sonnet-5-5".to_string(),
+            ..storage::AppConfig::default()
+        };
+        let body = build_byok_ask_body_for_config(&config, "Explain this", None).unwrap();
         assert_eq!(body["max_tokens"], ASK_OUTPUT_TOKEN_LIMIT);
     }
 
     #[test]
     fn byok_long_task_budget_preserves_provider_protocol_and_selection_toggle() {
-        for (provider, base_url, model, budget_field) in [
+        for (provider, base_url, model, budget_field, short_budget) in [
             (
                 "openai",
                 "https://api.openai.com/v1",
                 "gpt-5",
                 "max_completion_tokens",
+                ASK_OUTPUT_TOKEN_LIMIT,
             ),
             (
                 "claude",
                 "https://api.anthropic.com/v1",
-                "claude-sonnet-4-0",
+                "claude-sonnet-5-5",
                 "max_tokens",
+                ASK_ANTHROPIC_OUTPUT_TOKEN_LIMIT,
             ),
             (
                 "openai",
                 "https://example.test/v1",
                 "synthetic-model",
                 "max_tokens",
+                ASK_OUTPUT_TOKEN_LIMIT,
             ),
         ] {
             let config = storage::AppConfig {
@@ -4951,7 +5022,7 @@ mod tests {
             assert_eq!(
                 build_byok_ask_body_for_config(&config, "Explain this", None).unwrap()
                     [budget_field],
-                ASK_OUTPUT_TOKEN_LIMIT
+                short_budget
             );
         }
     }
